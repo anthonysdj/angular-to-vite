@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+#
+# mf — configure Angular + Vite Module Federation (route-based MFE).
+#
+# Usage:
+#   mf host   <remote-name> [--entry <url>] [--path <route-path>]
+#       Wire <remote-name> as a federated remote in this host project.
+#       Adds it to vite.config.ts, creates the type shim, and inserts a
+#       lazy route at /<route-path> (default: <remote-name>) that loads
+#       the remote's exposed Routes.
+#
+#   mf remote <name> [--port <num>]
+#       Configure this project as a remote that exposes its app routes
+#       under the federation name <name>. Sets server/preview port to
+#       <num> (default 5001). Scaffolds src/app/remote.routes.ts and a
+#       sample component if missing.
+#
+# Prereq: project must already be Vite-based (run ng-to-vite first).
+# Host subcommand additionally requires that --federation was run, OR the
+# script will inject federation() for you on first call.
+
+set -euo pipefail
+
+usage() {
+  sed -n '2,21p' "$0"
+}
+
+# --- arg parsing ------------------------------------------------------------
+SUBCMD="${1:-}"
+case "$SUBCMD" in
+  -h|--help|"") usage; exit 0 ;;
+  host|remote)  shift ;;
+  *) echo "unknown subcommand: $SUBCMD" >&2; usage >&2; exit 2 ;;
+esac
+
+NAME="${1:-}"
+[[ -z "$NAME" ]] && { echo "missing <name>" >&2; usage >&2; exit 2; }
+shift
+
+ENTRY=""
+ROUTE_PATH=""
+PORT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --entry) ENTRY="$2"; shift 2 ;;
+    --path)  ROUTE_PATH="$2"; shift 2 ;;
+    --port)  PORT="$2"; shift 2 ;;
+    *) echo "unknown flag: $1" >&2; exit 2 ;;
+  esac
+done
+
+# defaults
+: "${PORT:=5001}"
+: "${ENTRY:=http://localhost:${PORT}/remoteEntry.js}"
+: "${ROUTE_PATH:=$NAME}"
+
+# --- sanity -----------------------------------------------------------------
+[[ -f vite.config.ts ]] || { echo "vite.config.ts not found — run convert-angular-to-vite.sh first" >&2; exit 1; }
+command -v pnpm >/dev/null || { echo "pnpm is required" >&2; exit 1; }
+command -v perl >/dev/null || { echo "perl is required" >&2; exit 1; }
+
+ensure_mf_plugin() {
+  if ! grep -q '"@module-federation/vite"' package.json 2>/dev/null \
+     && ! grep -q "@module-federation/vite" vite.config.ts 2>/dev/null; then
+    echo "==> Installing @module-federation/vite"
+    pnpm add -D @module-federation/vite
+  fi
+}
+
+# ============================================================================
+# host subcommand
+# ============================================================================
+cmd_host() {
+  ensure_mf_plugin
+
+  # 1. Ensure vite.config.ts has a federation() block. If missing, inject one.
+  if ! grep -q "federation(" vite.config.ts; then
+    echo "==> Injecting federation() block into vite.config.ts"
+    cat > vite.config.ts <<'EOF'
+import { defineConfig } from 'vite';
+import angular from '@analogjs/vite-plugin-angular';
+import { federation } from '@module-federation/vite';
+
+export default defineConfig({
+  plugins: [
+    angular(),
+    federation({
+      name: 'host',
+      remotes: {
+      },
+      shared: {
+        '@angular/core':             { singleton: true, requiredVersion: '*' },
+        '@angular/common':           { singleton: true, requiredVersion: '*' },
+        '@angular/router':           { singleton: true, requiredVersion: '*' },
+        '@angular/platform-browser': { singleton: true, requiredVersion: '*' },
+        '@angular/forms':            { singleton: true, requiredVersion: '*' },
+        rxjs:                        { singleton: true, requiredVersion: '*' },
+      },
+    }),
+  ],
+  publicDir: 'public',
+  build: {
+    outDir: 'dist',
+    target: 'esnext',
+  },
+  resolve: {
+    mainFields: ['browser', 'module'],
+  },
+});
+EOF
+  fi
+
+  # 2. Add this remote to the remotes block (idempotent: skip if already there).
+  # Use the full object form with type:'module' so the runtime injects a
+  # <script type="module"> tag — otherwise the browser parses remoteEntry.js
+  # as a classic script and chokes on the ESM `import` keyword.
+  if grep -qE "^[[:space:]]*${NAME}:[[:space:]]*[\{'\"]" vite.config.ts; then
+    echo "==> Remote '${NAME}' already in vite.config.ts; leaving as-is"
+  else
+    echo "==> Adding remote '${NAME}' → ${ENTRY}"
+    NAME="$NAME" ENTRY="$ENTRY" perl -i -0777 -pe '
+      my $name  = $ENV{NAME};
+      my $entry = $ENV{ENTRY};
+      my $block = "remotes: {\n        ${name}: {\n          type: '"'"'module'"'"',\n          name: '"'"'${name}'"'"',\n          entry: '"'"'${entry}'"'"',\n        },";
+      s|remotes:\s*\{|$block|;
+    ' vite.config.ts
+  fi
+
+  # 3. Type shim so TS knows about the remote's exposed modules
+  mkdir -p src
+  if ! grep -q "declare module ['\"]${NAME}/" src/remotes.d.ts 2>/dev/null; then
+    echo "==> Appending '${NAME}/*' to src/remotes.d.ts"
+    echo "declare module '${NAME}/*';" >> src/remotes.d.ts
+  fi
+
+  # 4. Inject lazy route into app.routes.ts (idempotent)
+  ROUTES_FILE=$(find src -name 'app.routes.ts' | head -1)
+  if [[ -z "$ROUTES_FILE" ]]; then
+    echo "WARN: src/**/app.routes.ts not found — skipping route injection" >&2
+  elif grep -q "import('${NAME}/Routes')" "$ROUTES_FILE"; then
+    echo "==> Route for '${NAME}' already in $ROUTES_FILE; leaving as-is"
+  else
+    echo "==> Adding lazy route { path: '${ROUTE_PATH}' } to $ROUTES_FILE"
+    NAME="$NAME" RP="$ROUTE_PATH" perl -i -0777 -pe '
+      my $name = $ENV{NAME};
+      my $rp   = $ENV{RP};
+      s|(export const routes\s*:\s*Routes\s*=\s*\[)|$1\n  {\n    path: '"'"'${rp}'"'"',\n    loadChildren: () => import('"'"'${name}/Routes'"'"').then((m) => m.routes),\n  },|;
+    ' "$ROUTES_FILE"
+  fi
+
+  cat <<EOF
+
+Done. Host now consumes remote '${NAME}'.
+  Route:        /${ROUTE_PATH}
+  Entry URL:    ${ENTRY}
+  Type shim:    src/remotes.d.ts
+  Routes file:  ${ROUTES_FILE:-<not found>}
+
+Next: start the remote (must serve ${ENTRY}), then 'pnpm dev' in this host.
+EOF
+}
+
+# ============================================================================
+# remote subcommand
+# ============================================================================
+cmd_remote() {
+  ensure_mf_plugin
+
+  # Warn if vite.config.ts looks like a host (has remotes:) — we're about to
+  # overwrite it. Caller can ctrl-C.
+  if grep -q "remotes:" vite.config.ts; then
+    echo "WARN: vite.config.ts contains a 'remotes:' block — this project may already be a host." >&2
+    echo "      Continuing will overwrite vite.config.ts with a remote config." >&2
+    read -r -p "Continue? [y/N] " ans
+    [[ "$ans" =~ ^[Yy]$ ]] || { echo "aborted"; exit 1; }
+  fi
+
+  echo "==> Writing vite.config.ts (remote: '${NAME}', port ${PORT})"
+  cat > vite.config.ts <<EOF
+import { defineConfig } from 'vite';
+import angular from '@analogjs/vite-plugin-angular';
+import { federation } from '@module-federation/vite';
+
+export default defineConfig({
+  plugins: [
+    angular(),
+    federation({
+      name: '${NAME}',
+      filename: 'remoteEntry.js',
+      exposes: {
+        './Routes': './src/app/remote.routes.ts',
+      },
+      shared: {
+        '@angular/core':             { singleton: true, requiredVersion: '*' },
+        '@angular/common':           { singleton: true, requiredVersion: '*' },
+        '@angular/router':           { singleton: true, requiredVersion: '*' },
+        '@angular/platform-browser': { singleton: true, requiredVersion: '*' },
+        '@angular/forms':            { singleton: true, requiredVersion: '*' },
+        rxjs:                        { singleton: true, requiredVersion: '*' },
+      },
+    }),
+  ],
+  publicDir: 'public',
+  server: { port: ${PORT}, cors: true, origin: 'http://localhost:${PORT}' },
+  preview: { port: ${PORT}, cors: true },
+  build: {
+    outDir: 'dist',
+    target: 'esnext',
+  },
+  resolve: {
+    mainFields: ['browser', 'module'],
+  },
+});
+EOF
+
+  # Scaffold the exposed Routes file (only if missing — never clobber)
+  if [[ ! -f src/app/remote.routes.ts ]]; then
+    echo "==> Creating src/app/remote.routes.ts"
+    cat > src/app/remote.routes.ts <<'EOF'
+import { Routes } from '@angular/router';
+
+export const routes: Routes = [
+  {
+    path: '',
+    loadComponent: () =>
+      import('./remote.component').then((m) => m.RemoteComponent),
+  },
+];
+EOF
+  fi
+
+  # Scaffold the sample exposed component (only if missing)
+  if [[ ! -f src/app/remote.component.ts ]]; then
+    echo "==> Creating src/app/remote.component.ts"
+    cat > src/app/remote.component.ts <<EOF
+import { Component } from '@angular/core';
+
+@Component({
+  selector: 'mfe-${NAME}',
+  standalone: true,
+  template: \`<section style="padding:1rem"><h1>${NAME} remote works</h1></section>\`,
+})
+export class RemoteComponent {}
+EOF
+  fi
+
+  cat <<EOF
+
+Done. This project is now a remote named '${NAME}'.
+  Exposes:      '${NAME}/Routes'  →  src/app/remote.routes.ts
+  Sample comp:  src/app/remote.component.ts
+  Dev URL:      http://localhost:${PORT}/
+  remoteEntry:  http://localhost:${PORT}/remoteEntry.js
+
+In the host project, run:
+  mf host ${NAME} --entry http://localhost:${PORT}/remoteEntry.js
+
+Then start dev on both:
+  pnpm dev    # in this remote
+  pnpm dev    # in the host
+EOF
+}
+
+case "$SUBCMD" in
+  host)   cmd_host ;;
+  remote) cmd_remote ;;
+esac

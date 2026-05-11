@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+#
+# Convert an Angular CLI app to Vite (via @analogjs/vite-plugin-angular).
+# Optionally goes zoneless and sets up Module Federation as a shell host.
+#
+# Run from the project root (where angular.json lives):
+#   ng-to-vite [--zoneless] [--federation] [--all]
+#
+# Requirements: pnpm, jq, node. Assumes Angular 18+ with @angular/build.
+
+set -euo pipefail
+
+ZONELESS=0
+FEDERATION=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --zoneless)    ZONELESS=1 ;;
+    --federation)  FEDERATION=1 ;;
+    --all)         ZONELESS=1; FEDERATION=1 ;;
+    -h|--help)
+      sed -n '2,11p' "$0"; exit 0 ;;
+    *) echo "unknown flag: $arg" >&2; exit 2 ;;
+  esac
+done
+
+# --- sanity checks ----------------------------------------------------------
+[[ -f angular.json ]]   || { echo "angular.json not found — run from project root" >&2; exit 1; }
+[[ -f src/main.ts ]]    || { echo "src/main.ts not found" >&2; exit 1; }
+command -v pnpm >/dev/null || { echo "pnpm is required" >&2; exit 1; }
+command -v jq   >/dev/null || { echo "jq is required"   >&2; exit 1; }
+
+# Stock Angular tsconfig*.json ships as JSONC (with /* ... */ block comments).
+# jq is strict JSON-only, so we strip comments before piping through jq.
+# Strips /* ... */ anywhere and // only when it's the entire line — never
+# inside string values (so URLs like "https://..." are preserved).
+jsonc_to_json() {
+  perl -0777 -pe 's{/\*.*?\*/}{}gs; s{^\s*//.*\n}{}gm' "$1"
+}
+
+# --- step 1: install vite + analog plugin -----------------------------------
+echo "==> Installing vite + @analogjs/vite-plugin-angular"
+pnpm add -D vite @analogjs/vite-plugin-angular
+
+# --- step 2: write vite.config.ts ------------------------------------------
+echo "==> Writing vite.config.ts"
+cat > vite.config.ts <<'EOF'
+import { defineConfig } from 'vite';
+import angular from '@analogjs/vite-plugin-angular';
+
+export default defineConfig({
+  plugins: [angular()],
+  publicDir: 'public',
+  build: {
+    outDir: 'dist',
+    target: 'es2022',
+  },
+  resolve: {
+    mainFields: ['browser', 'module'],
+  },
+});
+EOF
+
+# --- step 2b: ensure main.ts imports zone.js -------------------------------
+# Angular CLI injects zone.js via angular.json's `polyfills` field. Vite does
+# not — so without an explicit import, the browser hits NG0908 at runtime.
+# (If --zoneless is set, step 6 will remove this again.)
+if ! grep -q "zone.js" src/main.ts; then
+  echo "==> Injecting zone.js import into src/main.ts"
+  tmp=$(mktemp)
+  { echo "import 'zone.js';"; cat src/main.ts; } > "$tmp"
+  mv "$tmp" src/main.ts
+fi
+
+# --- step 3: create root index.html ----------------------------------------
+# Vite expects index.html at the project root with a module script tag.
+# We keep src/index.html for the Angular CLI to use.
+echo "==> Writing root index.html"
+PROJECT_TITLE=$(jq -r '.projects | to_entries[0].key' angular.json)
+cat > index.html <<EOF
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>${PROJECT_TITLE}</title>
+  <base href="/">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
+</head>
+<body>
+  <app-root></app-root>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
+EOF
+
+# --- step 4: patch tsconfig.json -------------------------------------------
+echo "==> Patching tsconfig.json (useDefineForClassFields=false)"
+tmp=$(mktemp)
+jsonc_to_json tsconfig.json | jq '.compilerOptions.useDefineForClassFields = false' > "$tmp"
+[[ -s "$tmp" ]] || { echo "ERROR: tsconfig.json patch failed" >&2; rm -f "$tmp"; exit 1; }
+mv "$tmp" tsconfig.json
+
+# --- step 5: patch package.json scripts ------------------------------------
+echo "==> Patching package.json scripts"
+tmp=$(mktemp)
+jq '
+    .scripts = (.scripts // {})
+  | .scripts.start       = "vite"
+  | .scripts.dev         = "vite"
+  | .scripts.build       = "vite build"
+  | .scripts.preview     = "vite preview"
+  | .scripts["ng:build"] = "ng build"
+  | .scripts["ng:serve"] = "ng serve"
+  | .scripts.watch       = "vite build --watch"
+' package.json > "$tmp"
+# refuse to overwrite with an empty/bogus file
+[[ -s "$tmp" ]] || { echo "ERROR: jq produced empty output; package.json untouched" >&2; rm -f "$tmp"; exit 1; }
+mv "$tmp" package.json
+# verify the patch actually landed
+jq -e '.scripts.dev == "vite"' package.json >/dev/null \
+  || { echo "ERROR: scripts.dev was not added to package.json" >&2; exit 1; }
+
+# --- step 6: zoneless (optional) -------------------------------------------
+if [[ $ZONELESS -eq 1 ]]; then
+  echo "==> Converting to zoneless"
+
+  # main.ts: drop any zone.js import (single or double quoted)
+  sed -i.bak "/^import [\"']zone\.js[\"'];\{0,1\}$/d" src/main.ts && rm -f src/main.ts.bak
+
+  # app.config.ts: swap provideZoneChangeDetection → provideZonelessChangeDetection,
+  # and strip its argument (POSIX-compatible regex; works on macOS BSD sed)
+  CONFIG=$(find src -name 'app.config.ts' | head -1)
+  if [[ -n "$CONFIG" ]]; then
+    sed -i.bak \
+      -e 's/provideZoneChangeDetection/provideZonelessChangeDetection/g' \
+      -e 's/provideZonelessChangeDetection([^)]*)/provideZonelessChangeDetection()/g' \
+      "$CONFIG" && rm -f "${CONFIG}.bak"
+    grep -q 'provideZonelessChangeDetection()' "$CONFIG" \
+      || { echo "ERROR: zoneless swap didn't apply to $CONFIG" >&2; exit 1; }
+  else
+    echo "WARN: app.config.ts not found; skipping zoneless provider swap" >&2
+  fi
+
+  # angular.json: strip zone.js from polyfills (build + test)
+  tmp=$(mktemp)
+  jsonc_to_json angular.json | jq '(.. | objects | select(.polyfills?) | .polyfills) |=
+        map(select(. != "zone.js" and . != "zone.js/testing"))' \
+     > "$tmp"
+  [[ -s "$tmp" ]] || { echo "ERROR: angular.json patch failed" >&2; rm -f "$tmp"; exit 1; }
+  mv "$tmp" angular.json
+
+  # uninstall zone.js
+  pnpm remove zone.js 2>/dev/null || true
+fi
+
+# --- step 7: module federation (optional) ----------------------------------
+if [[ $FEDERATION -eq 1 ]]; then
+  echo "==> Adding module federation (@module-federation/vite)"
+  pnpm add -D @module-federation/vite
+
+  cat > vite.config.ts <<'EOF'
+import { defineConfig } from 'vite';
+import angular from '@analogjs/vite-plugin-angular';
+import { federation } from '@module-federation/vite';
+
+export default defineConfig({
+  plugins: [
+    angular(),
+    federation({
+      name: 'host',
+      remotes: {
+        // mfe1: {
+        //   type: 'module',
+        //   name: 'mfe1',
+        //   entry: 'http://localhost:5001/remoteEntry.js',
+        // },
+      },
+      shared: {
+        '@angular/core':             { singleton: true, requiredVersion: '*' },
+        '@angular/common':           { singleton: true, requiredVersion: '*' },
+        '@angular/router':           { singleton: true, requiredVersion: '*' },
+        '@angular/platform-browser': { singleton: true, requiredVersion: '*' },
+        '@angular/forms':            { singleton: true, requiredVersion: '*' },
+        rxjs:                        { singleton: true, requiredVersion: '*' },
+      },
+    }),
+  ],
+  publicDir: 'public',
+  build: {
+    outDir: 'dist',
+    target: 'esnext',
+  },
+  resolve: {
+    mainFields: ['browser', 'module'],
+  },
+});
+EOF
+fi
+
+echo
+echo "Done."
+echo "  Dev:     pnpm dev"
+echo "  Build:   pnpm build"
+echo "  Preview: pnpm preview"
+echo "  Angular CLI still available via: pnpm ng:build / pnpm ng:serve / pnpm ng update"
